@@ -17,11 +17,11 @@ The skill provides consistent coding conventions, synthesis-aware design practic
 
 ## Installation
 
-<!-- ### Using skills.sh
+### Using skills.sh
 
 ```bash
 npx skills add sarst04/verilog-rtl-skill
-``` -->
+```
 
 ### Manual Installation
 
