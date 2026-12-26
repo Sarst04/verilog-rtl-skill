@@ -1,0 +1,2 @@
+Prompt: ddesign restoring divider in verilog 
+Agent : Claude Sonnet 5.6 Thinking: low
