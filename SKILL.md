@@ -1,5 +1,5 @@
 ---
-name: verilog-rtl
+name: "verilog-rtl"
 description: Write, review, fix or debug synthesizable RTL in Verilog (IEEE 1364-2005). Use whenever the user asks for a hardware module, FSM, counter, FIFO, ALU, register file, bus interface or any .v design code, even if they don't say "synthesizable" or "RTL".
 ---
 
@@ -76,7 +76,66 @@ avr_decoder avrDecoder (
 - Combinational: `always @(*)`, blocking `=` only.
 - A signal MUST have exactly one driver: one `always` block or one `assign`, never both.
 - Give each register or combinational signal its own `always` block. Share one only between closely related signals, such as the two operand registers of a multiplier.
+- Exception: all registers written through the same memory interface MUST share one sequential block, with one reset branch and one `case` on the address (see Memory-mapped registers).
 - Use `begin` and `end` for every `if`, `else`, `case` item (including `default`) and `always` block.
+
+### Memory-mapped registers
+Use one block for every register on the same memory interface, not one block per register.
+
+```verilog
+always @(posedge clk) begin
+    if (rst) begin
+        control        <= 4'd0;
+        change_control <= 3'd0;
+        change_mask0   <= 8'd0;
+        change_mask1   <= 8'd0;
+        change_mask2   <= 8'd0;
+    end else if (data_write) begin
+        case (data_address)
+            DATA_EICRA: begin
+                control <= data_write_data[3:0];
+            end
+            DATA_PCICR: begin
+                change_control <= data_write_data[2:0];
+            end
+            DATA_PCMSK0: begin
+                change_mask0 <= data_write_data;
+            end
+            DATA_PCMSK1: begin
+                change_mask1 <= data_write_data;
+            end
+            DATA_PCMSK2: begin
+                change_mask2 <= data_write_data;
+            end
+            default: begin
+            end
+        endcase
+    end
+end
+```
+
+### Clock and reset
+- NEVER gate a clock or a reset in RTL. Connect `clk` and `rst` straight to registers and instances: no `clk & enable`, no `rst | clear`.
+- To hold a register, use an enable signal inside the clocked block.
+- To clear a register, define a new signal (`clear`, `clear_MX`). NEVER combine it with `rst`.
+- Test `rst` first, then `clear` in its own branch, then `enable`.
+- `clear` is synchronous, also in asynchronous reset designs. Never add it to the sensitivity list.
+
+```verilog
+// Wrong: clear gated with reset
+assign stage_rst = rst | clear;
+
+// Right: separate branches
+always @(posedge clk) begin
+    if (rst) begin
+        count <= {WIDTH{1'b0}};
+    end else if (clear) begin
+        count <= {WIDTH{1'b0}};
+    end else if (enable) begin
+        count <= count + 1'b1;
+    end
+end
+```
 
 ### Latches, constants and expressions
 - Every `always @(*)` block first assigns a default to every signal it drives, even when all branches already assign it.
@@ -236,6 +295,117 @@ module stream_register #(
 endmodule
 ```
 
+### Pipelines
+- Pipeline when a path cannot meet the clock target or the user asks for throughput. State the latency (cycles) and throughput (one result every N cycles) in the assumptions.
+- Cut stages so their logic depth is balanced. Register each stage's results, with no combinational feedback from a later stage's data to an earlier one unless it is a deliberate forwarding path.
+- Name stage signals with a stage suffix (`product_s1`, `valid_s1`), before any port suffix.
+- Everything belonging to one item (data, control, address, tag) MUST move through the same stages together. Delay any value that bypasses a stage by the same number of cycles.
+- Every stage has a `valid` bit. It travels in the same pipeline register as the stage's data.
+- Build every stage boundary from the separate `register` module below (`register.v`). NEVER write pipeline registers as inline `always` blocks.
+- Use one `register` instance per stage boundary. Concatenate that stage's signals on `regIn` and `regOut` in the same order, and make `WIDTH` their exact total.
+- Name each instance after its stage (`Mul_Reg`). Pass the width as `#(WIDTH_VALUE)`. These are exceptions to the instance naming and named parameter rules.
+- The reset of `register` MUST match the rest of the design. Synchronous design (the default): `always @(posedge clk)`. Asynchronous design: `always @(posedge clk, posedge rst)`. Change only the sensitivity list, and never mix the two styles in one design.
+- `clear` flushes the stage to zero and has priority over `enable`.
+- Stall with `enable` (for example `.enable(~stall_MX)`), never gated clocks. Without backpressure, omit `ready`. With backpressure, a stage loads when it is empty or the next stage accepts (`ready_s1 = !valid_s1 || ready_s2`), so bubbles collapse.
+- That `ready` chain is combinational through every stage. If it limits timing, break it with a skid buffer.
+- A flush drives `clear` on all affected stages.
+- For data hazards (a stage needs a result still in the pipeline), choose forwarding or stall explicitly and say which.
+
+```verilog
+module register #(
+    parameter WIDTH     = 8,
+    parameter RST_VALUE = {WIDTH{1'b0}}
+)(
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             enable,
+    input  wire             clear,
+    input  wire [WIDTH-1:0] regIn,
+    output reg  [WIDTH-1:0] regOut
+);
+    always @(posedge clk) begin    // asynchronous design: add ", posedge rst"
+        if (rst) begin
+            regOut <= RST_VALUE;
+        end else if (clear) begin
+            regOut <= {WIDTH{1'b0}};
+        end else if (enable) begin
+            regOut <= regIn;
+        end
+    end
+endmodule
+```
+
+Use it like this:
+
+```verilog
+register #(130) Mul_Reg (
+    .clk(clk),
+    .rst(rst),
+    .enable(~stall_MX),
+    .clear(clear_MX),
+    .regIn({wordSelect_X1_o, mulEn_X1_o,
+            wallaceSum_X1_o, wallaceCarry_X1_o}),
+    .regOut({wordSelect_X2_i, mulEn_X2_i,
+             wallaceSum_X2_i, wallaceCarry_X2_i})
+);
+```
+
+A two-stage pipeline with valid/ready, built from `register`:
+
+```verilog
+module multiply_add_pipeline #(
+    parameter WIDTH = 16
+)(
+    input  wire             clk,
+    input  wire             rst,
+    input  wire             valid_i,
+    output wire             ready_o,
+    input  wire [WIDTH-1:0] a_i,
+    input  wire [WIDTH-1:0] b_i,
+    input  wire [WIDTH-1:0] c_i,
+    output wire             valid_o,
+    input  wire             ready_i,
+    output wire [2*WIDTH:0] result_o
+);
+    localparam S1_WIDTH = 3*WIDTH + 1;    // valid, product, addend
+    localparam S2_WIDTH = 2*WIDTH + 2;    // valid, result
+
+    wire               valid_s1;
+    wire [2*WIDTH-1:0] product_s1;
+    wire [WIDTH-1:0]   addend_s1;
+    wire [2*WIDTH-1:0] product;
+    wire [2*WIDTH:0]   sum;
+    wire               ready_s2;
+
+    assign ready_s2 = !valid_o || ready_i;
+    assign ready_o  = !valid_s1 || ready_s2;
+
+    // Stage 1: multiply
+    assign product = {{WIDTH{1'b0}}, a_i} * {{WIDTH{1'b0}}, b_i};
+
+    register #(S1_WIDTH) Mul_Reg (
+        .clk(clk),
+        .rst(rst),
+        .enable(ready_o),
+        .clear(1'b0),
+        .regIn({valid_i, product, c_i}),
+        .regOut({valid_s1, product_s1, addend_s1})
+    );
+
+    // Stage 2: add
+    assign sum = {1'b0, product_s1} + {{(WIDTH+1){1'b0}}, addend_s1};
+
+    register #(S2_WIDTH) Add_Reg (
+        .clk(clk),
+        .rst(rst),
+        .enable(ready_s2),
+        .clear(1'b0),
+        .regIn({valid_s1, sum}),
+        .regOut({valid_o, result_o})
+    );
+endmodule
+```
+
 ## 7. Synthesis and hardware
 
 ### Complete code only
@@ -244,14 +414,14 @@ endmodule
 
 ### Not allowed
 - `$display`, `$finish`, `$monitor`, `#` delays and `initial`. The one exception is an `initial` block that only validates parameters, which may use `$display` and `$finish`. These constructs belong in testbenches.
-- `fork`/`join`, `force`, gated clocks built from logic (use clock enables) and inferred latches unless requested.
+- `fork`/`join`, `force`, gated clocks or resets (section 5, Clock and reset) and inferred latches unless requested.
 
 ### Hardware care
 - Asynchronous reset, when requested: `always @(posedge clk or posedge rst)`, testing `rst` first.
 - Depth 1: `$clog2(1)` is 0, which gives a broken address width. Force the width to at least 1 and check pointer wrap.
 - Clock domain crossing: two-flop synchronizer for single bits; async FIFO or handshake for buses.
 - RAM: use the vendor's inference template (synchronous read, no array reset) for block RAM.
-- Note long combinational paths, wide multipliers and dividers, and suggest pipelining.
+- Note long combinational paths, wide multipliers and dividers, and suggest pipelining (section 6, Pipelines).
 
 ## 8. Verification
 If tools are available, check with all source files:
